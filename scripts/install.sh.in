@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+umask 022
+version='@VERSION@'
+expected='@SHA256@'
+url="https://github.com/erasmoperes/adrofa-tools/releases/download/v$version/adrofa-tools-macos-universal.zip"
+fail() { echo "Ошибка: $*" >&2; exit 1; }
+[[ "$(uname -s)" == Darwin ]] || fail "Нужна macOS."
+(( $(/usr/bin/sw_vers -productVersion | cut -d. -f1) >= 13 )) || fail "Нужна macOS 13 или новее."
+[[ $EUID != 0 ]] || fail "Запустите установщик от своего пользователя, без sudo."
+
+target="$HOME/Applications"
+mkdir -p "$target"
+stage=$(/usr/bin/mktemp -d "$target/.adrofa-tools.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+names=("Dock Reset" "Dock Sweep")
+ids=(io.github.erasmoperes.DockReset local.adrofa.DockSweep)
+lock="$target/.adrofa-tools.install-lock"
+
+echo "Скачиваю Adrofa Tools ${version}…"
+/usr/bin/curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 "$url" -o "$stage/release.zip"
+actual=$(/usr/bin/shasum -a 256 "$stage/release.zip" | cut -d ' ' -f 1)
+[[ "$actual" == "$expected" ]] || fail "Контрольная сумма архива не совпала."
+/usr/bin/ditto -x -k "$stage/release.zip" "$stage/payload"
+mkdir "$lock" 2>/dev/null || fail "Установка уже выполняется. Если предыдущий запуск прервался, проверьте $lock."
+cleanup() {
+    local i dest
+    for i in 0 1; do
+        dest="$target/${names[i]}.app"
+        if [[ -d "$stage/previous-$i" && ! -e "$dest" ]]; then
+            mv "$stage/previous-$i" "$dest" || return 1
+        fi
+    done
+    rmdir "$lock"
+    rm -rf "$stage"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+for i in 0 1; do
+    name="${names[i]}.app"
+    app="$stage/payload/$name"
+    [[ -d "$app" && ! -L "$app" ]] || fail "В архиве отсутствует $name."
+    [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == "${ids[i]}" ]] || fail "Некорректный идентификатор $name."
+    /usr/bin/codesign --verify --strict --all-architectures "$app"
+    /usr/bin/xattr -dr com.apple.quarantine "$app"
+    dest="$target/$name"
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        [[ -d "$dest" && ! -L "$dest" ]] || fail "Путь уже занят: $dest."
+        [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$dest/Contents/Info.plist" 2>/dev/null || true)" == "${ids[i]}" ]] || fail "В $dest находится другое приложение."
+    fi
+done
+
+for i in 0 1; do
+    name="${names[i]}.app"
+    dest="$target/$name"
+    if [[ -d "$dest" ]]; then
+        mv "$dest" "$stage/previous-$i"
+    fi
+    if ! mv "$stage/payload/$name" "$dest"; then
+        if [[ -d "$stage/previous-$i" ]]; then mv "$stage/previous-$i" "$dest"; fi
+        fail "Не удалось установить $name."
+    fi
+done
+
+result=$(/usr/bin/osascript -l JavaScript "$stage/payload/pin-dock.js" "$target/Dock Reset.app" "$target/Dock Sweep.app")
+if [[ "$result" == changed ]]; then
+    /usr/bin/killall -u "$(/usr/bin/id -un)" Dock || true
+fi
+echo "Готово. Dock Reset и Dock Sweep установлены в $target и закреплены в Dock."
